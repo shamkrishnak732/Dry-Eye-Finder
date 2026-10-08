@@ -1,20 +1,2 @@
-[project]
-name = "dry-eye-finder"
-version = "0.1.0"
-description = "Dry Eye Finder - ML-based dry eye detection app"
-requires-python = ">=3.12"
-dependencies = [
-    "fastapi>=0.115.0",
-    "uvicorn>=0.30.0",
-    "python-multipart>=0.0.12",
-    "pillow>=10.0.0",
-    "numpy>=1.24.0",
-    "pandas>=2.0.0",
-    "openpyxl>=3.1.0",
-    "pydantic>=2.7.0",
-    "xgboost>=3.4.0",
-    "opencv-python-headless>=4.8.0",
-]
-
 [tool.vercel]
 entrypoint = "backend.app:app"
