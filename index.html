@@ -1390,7 +1390,7 @@
           try {
             const formData = new FormData();
             formData.append('image', file);
-            fetch('http://localhost:8000/upload-image', { method: 'POST', body: formData })
+            fetch(window.location.protocol.startsWith('http') ? '/upload-image' : 'http://localhost:8000/upload-image', { method: 'POST', body: formData })
               .then(res => res.ok ? res.json() : null)
               .then(apiData => {
                 if (apiData && apiData.metrics && apiData.metrics.least_temp && apiData.metrics.high_temp) {
@@ -4167,7 +4167,7 @@
           try {
             const formData = new FormData();
             formData.append('image', file);
-            fetch('http://localhost:8000/upload-image', { method: 'POST', body: formData })
+            fetch(window.location.protocol.startsWith('http') ? '/upload-image' : 'http://localhost:8000/upload-image', { method: 'POST', body: formData })
               .then(res => res.ok ? res.json() : null)
               .then(apiData => {
                 if (apiData && apiData.metrics && apiData.metrics.least_temp && apiData.metrics.high_temp) {

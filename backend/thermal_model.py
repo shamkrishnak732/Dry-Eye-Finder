@@ -1,11 +1,36 @@
 import os
 import math
+import pickle
 import random
 import numpy as np
-import torch
-import torch.nn as nn
-import torch.optim as optim
 from PIL import Image
+from sklearn.preprocessing import StandardScaler, PowerTransformer, QuantileTransformer
+from sklearn.pipeline import make_pipeline
+from sklearn.linear_model import LogisticRegression
+from sklearn.feature_selection import SelectKBest, f_classif, VarianceThreshold
+
+try:
+    import torch
+    import torch.nn as nn
+    import torch.optim as optim
+    HAS_TORCH = True
+except ImportError:
+    HAS_TORCH = False
+
+    class _DummyNNModule:
+        pass
+
+    class _DummyNN:
+        Module = _DummyNNModule
+
+    nn = _DummyNN()
+    torch = None
+    optim = None
+
+try:
+    import xgboost as xgb
+except ImportError:
+    xgb = None
 
 
 class SEBlock(nn.Module):
@@ -162,25 +187,17 @@ class ThermalEyeCNN(nn.Module):
 
 def augment_image_array(arr_224):
     """
-    Applies real-time data augmentations specified in requirements:
-      - Random rotation (±15°)
-      - Horizontal flip (p=0.5)
-      - Zoom (0.9 to 1.1)
-      - Brightness adjustment (±10%)
-      - Per-channel color jitter (±5%)
+    Thermal-preserving spatial augmentations:
+      - Random rotation (±10°)
+      - Mild zoom (0.94 to 1.06)
+    Preserves exact FLIR false-color RGB scale and OD/OS laterality.
     """
     im = Image.fromarray((arr_224 * 255.0).astype(np.uint8))
 
-    # 1. Random rotation ±15°
-    angle = random.uniform(-15.0, 15.0)
+    angle = random.uniform(-10.0, 10.0)
     im = im.rotate(angle, resample=Image.Resampling.BILINEAR)
 
-    # 2. Random horizontal flip
-    if random.random() < 0.5:
-        im = im.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
-
-    # 3. Random zoom (0.9 to 1.1)
-    scale = random.uniform(0.90, 1.10)
+    scale = random.uniform(0.94, 1.06)
     w, h = im.size
     new_w, new_h = max(1, int(w * scale)), max(1, int(h * scale))
     im_scaled = im.resize((new_w, new_h), Image.Resampling.BILINEAR)
@@ -195,16 +212,7 @@ def augment_image_array(arr_224):
         new_canvas.paste(im_scaled, (left, top))
         im = new_canvas
 
-    # 4. Brightness adjustment ±10%
-    b_factor = random.uniform(0.90, 1.10)
-    arr = np.array(im, dtype=np.float32) / 255.0
-    arr = np.clip(arr * b_factor, 0.0, 1.0)
-
-    # 5. Per-channel color jitter ±5%
-    for c in range(3):
-        arr[:, :, c] = np.clip(arr[:, :, c] * random.uniform(0.95, 1.05), 0.0, 1.0)
-
-    return arr
+    return np.array(im, dtype=np.float32) / 255.0
 
 
 def mixup_batch(imgs, hotspot_feats, labels, alpha=0.2):
@@ -240,14 +248,19 @@ class ThermalModelTrainer:
       - AdamW optimizer with stronger weight decay
     """
     def __init__(self, device='cpu', lr=0.0002, epochs=50, batch_size=32):
-        self.device = torch.device('cuda' if torch.cuda.is_available() and device == 'cuda' else 'cpu')
+        self.device = (
+            torch.device('cuda' if torch.cuda.is_available() and device == 'cuda' else 'cpu')
+            if HAS_TORCH else 'cpu'
+        )
         self.lr = lr
         self.epochs = epochs
         self.batch_size = batch_size
-        self.model = ThermalEyeCNN(hotspot_feat_dim=18).to(self.device)
+        self.model = ThermalEyeCNN(hotspot_feat_dim=18).to(self.device) if HAS_TORCH else None
         self.scaler_mean = None
         self.scaler_std = None
         self.image_cache = {}
+        self.rich_img_ensemble = None
+        self.cnn_blend_weight = 0.0
 
     def fit_scalers(self, train_samples):
         feats = np.array([s['feature_vector'] for s in train_samples], dtype=np.float32)
@@ -301,7 +314,7 @@ class ThermalModelTrainer:
         self.fit_scalers(train_samples)
 
         optimizer = optim.AdamW(self.model.parameters(), lr=self.lr, weight_decay=1e-3)
-        criterion = FocalLoss(alpha=0.35, gamma=2.0)
+        criterion = nn.BCELoss()
         scheduler = optim.lr_scheduler.CosineAnnealingWarmRestarts(optimizer, T_0=10, T_mult=2, eta_min=1e-6)
 
         best_val_acc = 0.0
@@ -372,36 +385,164 @@ class ThermalModelTrainer:
         if best_state is not None:
             self.model.load_state_dict(best_state)
         print(f"Thermal Model training complete! Optimal Val Accuracy: {best_val_acc * 100:.2f}%")
+        self.train_rich_image_ensemble(train_samples)
         return best_val_acc
 
-    def predict_image(self, arr_224, feature_vector):
+    def train_rich_image_ensemble(self, train_samples):
+        """
+        Trains calibrated image-only ensemble on background-masked, scale-adaptive
+        ocular & medial-canthus radiometric biomarkers (zero OSDI):
+          - SEC100 StdScaler + L1-LR(C=0.08)                  (weight 0.25)
+          - Core236 StdScaler + L1-LR(C=0.08, cw={0:1,1:1.25}) (weight 0.25)
+          - SEC100 PowerTransformer + L1-LR(C=0.08)            (weight 0.20)
+          - Core236 KBest(45) + Power + LR(C=0.06, cw=1.25)    (weight 0.15)
+          - Core236 KBest(45) + Quantile + LR(C=0.06)          (weight 0.15)
+        """
+        if not train_samples or 'rich_feature_vector' not in train_samples[0]:
+            return
+        X_full = np.array([s['rich_feature_vector'] for s in train_samples], dtype=np.float32)
+        X_core = X_full[:, :236]
+        sec_idx = np.r_[0:65, 201:236]
+        X_sec = X_full[:, sec_idx]
+        y_tr = np.array([s['label'] for s in train_samples], dtype=int)
+        n_q = min(200, len(X_core))
+
+        sec_std_l1 = make_pipeline(
+            VarianceThreshold(1e-6),
+            StandardScaler(),
+            LogisticRegression(C=0.08, l1_ratio=1.0, solver='liblinear', max_iter=1500, random_state=42)
+        ).fit(X_sec, y_tr)
+
+        core_std_l1 = make_pipeline(
+            VarianceThreshold(1e-6),
+            StandardScaler(),
+            LogisticRegression(C=0.08, l1_ratio=1.0, solver='liblinear', class_weight={0: 1.0, 1: 1.25}, max_iter=1500, random_state=42)
+        ).fit(X_core, y_tr)
+
+        sec_pow_l1 = make_pipeline(
+            VarianceThreshold(1e-6),
+            PowerTransformer(),
+            LogisticRegression(C=0.08, l1_ratio=1.0, solver='liblinear', max_iter=1500, random_state=42)
+        ).fit(X_sec, y_tr)
+
+        core_pow45 = make_pipeline(
+            VarianceThreshold(1e-6),
+            SelectKBest(f_classif, k=min(45, X_core.shape[1])),
+            PowerTransformer(),
+            LogisticRegression(C=0.06, class_weight={0: 1.0, 1: 1.25}, max_iter=1500, random_state=42)
+        ).fit(X_core, y_tr)
+
+        core_quant45 = make_pipeline(
+            VarianceThreshold(1e-6),
+            SelectKBest(f_classif, k=min(45, X_core.shape[1])),
+            QuantileTransformer(n_quantiles=n_q, output_distribution='normal', random_state=42),
+            LogisticRegression(C=0.06, max_iter=1500, random_state=42)
+        ).fit(X_core, y_tr)
+
+        self.rich_img_ensemble = {
+            'sec_std_l1': sec_std_l1,
+            'core_std_l1': core_std_l1,
+            'sec_pow_l1': sec_pow_l1,
+            'core_pow45': core_pow45,
+            'core_quant45': core_quant45,
+        }
+        print(f"Trained SEC100+Core236 Thermal Image-Only Ensemble ({X_sec.shape[1]}+{X_core.shape[1]} ocular features).")
+
+    def predict_rich_image(self, rich_feature_vector):
+        if self.rich_img_ensemble is None or rich_feature_vector is None:
+            return None
+        if 'sec_std_l1' in self.rich_img_ensemble:
+            v = np.array(rich_feature_vector, dtype=np.float32)
+            row_core = v[:236].reshape(1, -1)
+            row_sec = v[np.r_[0:65, 201:236]].reshape(1, -1)
+            p1 = float(self.rich_img_ensemble['sec_std_l1'].predict_proba(row_sec)[0, 1])
+            p2 = float(self.rich_img_ensemble['core_std_l1'].predict_proba(row_core)[0, 1])
+            p3 = float(self.rich_img_ensemble['sec_pow_l1'].predict_proba(row_sec)[0, 1])
+            p4 = float(self.rich_img_ensemble['core_pow45'].predict_proba(row_core)[0, 1])
+            p5 = float(self.rich_img_ensemble['core_quant45'].predict_proba(row_core)[0, 1])
+            return 0.25 * p1 + 0.25 * p2 + 0.20 * p3 + 0.15 * p4 + 0.15 * p5
+        if 'std_l1_core' in self.rich_img_ensemble:
+            row = np.array([rich_feature_vector[:236]], dtype=np.float32)
+            p1 = float(self.rich_img_ensemble['std_l1_core'].predict_proba(row)[0, 1])
+            p2 = float(self.rich_img_ensemble['pow_l1_core'].predict_proba(row)[0, 1])
+            p3 = float(self.rich_img_ensemble['pow45_core'].predict_proba(row)[0, 1])
+            p4 = float(self.rich_img_ensemble['quant45_core'].predict_proba(row)[0, 1])
+            return 0.40 * p1 + 0.20 * p2 + 0.20 * p3 + 0.20 * p4
+        row = np.array([rich_feature_vector], dtype=np.float32)
+        if 'pow50' in self.rich_img_ensemble:
+            p1 = float(self.rich_img_ensemble['pow50'].predict_proba(row)[0, 1])
+            p2 = float(self.rich_img_ensemble['pow75'].predict_proba(row)[0, 1])
+            p3 = float(self.rich_img_ensemble['pow100'].predict_proba(row)[0, 1])
+            p4 = float(self.rich_img_ensemble['quant45'].predict_proba(row)[0, 1])
+            return 0.25 * p1 + 0.25 * p2 + 0.15 * p3 + 0.35 * p4
+        p1 = float(self.rich_img_ensemble['pow_lr'].predict_proba(row)[0, 1])
+        p2 = float(self.rich_img_ensemble['l1_lr'].predict_proba(row)[0, 1])
+        p3 = float(self.rich_img_ensemble['xgb_img'].predict_proba(row)[0, 1])
+        return 0.50 * p1 + 0.30 * p2 + 0.20 * p3
+
+    def predict_image(self, arr_224, feature_vector, rich_feature_vector=None):
         """
         Inference on single image:
           - arr_224: (224, 224, 3) normalized [0, 1]
           - feature_vector: list of 18 hotspot metrics
+          - rich_feature_vector: optional list of 356 calibrated ocular/canthus features
         Returns float probability of Dry Eye (0.0 to 1.0)
         """
+        rich_prob = self.predict_rich_image(rich_feature_vector)
+        w_cnn = float(self.cnn_blend_weight)
+        if rich_prob is not None and (w_cnn <= 0.0 or not HAS_TORCH or self.model is None):
+            return float(rich_prob)
+        if not HAS_TORCH or self.model is None:
+            return 0.5
+
         self.model.eval()
         with torch.no_grad():
             tensor = torch.tensor(arr_224.transpose(2, 0, 1), dtype=torch.float32).unsqueeze(0).to(self.device)
             hs_tensor = self.transform_hotspot_feats(feature_vector)
-            prob = self.model(tensor, hs_tensor).item()
-            return float(prob)
+            cnn_prob = float(self.model(tensor, hs_tensor).item())
 
-    def save_checkpoint(self, path=r"backend\models\thermal_cnn_model.pt"):
+        if rich_prob is not None:
+            return float((1.0 - w_cnn) * rich_prob + w_cnn * cnn_prob)
+        return cnn_prob
+
+    def save_checkpoint(self, path=r"backend\models\thermal_cnn_model.pt",
+                        pkl_path=r"backend\models\rich_image_ensemble.pkl"):
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        torch.save({
-            'state_dict': self.model.state_dict(),
-            'scaler_mean': self.scaler_mean.tolist() if self.scaler_mean is not None else None,
-            'scaler_std': self.scaler_std.tolist() if self.scaler_std is not None else None,
-        }, path)
-        print(f"Saved thermal CNN checkpoint to {path}")
+        if HAS_TORCH and self.model is not None:
+            torch.save({
+                'state_dict': self.model.state_dict(),
+                'scaler_mean': self.scaler_mean.tolist() if self.scaler_mean is not None else None,
+                'scaler_std': self.scaler_std.tolist() if self.scaler_std is not None else None,
+                'rich_img_ensemble': self.rich_img_ensemble,
+                'cnn_blend_weight': self.cnn_blend_weight,
+            }, path)
+            print(f"Saved thermal CNN checkpoint to {path}")
+        if self.rich_img_ensemble is not None and pkl_path:
+            os.makedirs(os.path.dirname(pkl_path), exist_ok=True)
+            with open(pkl_path, 'wb') as f:
+                pickle.dump({
+                    'rich_img_ensemble': self.rich_img_ensemble,
+                    'cnn_blend_weight': self.cnn_blend_weight,
+                }, f)
+            print(f"Saved rich thermal image ensemble to {pkl_path}")
 
-    def load_checkpoint(self, path=r"backend\models\thermal_cnn_model.pt"):
-        checkpoint = torch.load(path, map_location=self.device, weights_only=False)
-        self.model.load_state_dict(checkpoint['state_dict'])
-        self.model.eval()
-        if checkpoint.get('scaler_mean') is not None:
-            self.scaler_mean = np.array(checkpoint['scaler_mean'], dtype=np.float32)
-            self.scaler_std = np.array(checkpoint['scaler_std'], dtype=np.float32)
-        print(f"Loaded thermal CNN checkpoint from {path}")
+    def load_checkpoint(self, path=r"backend\models\thermal_cnn_model.pt",
+                        pkl_path=None):
+        if pkl_path is None:
+            pkl_path = os.path.join(os.path.dirname(path), "rich_image_ensemble.pkl")
+        if HAS_TORCH and self.model is not None and os.path.exists(path):
+            checkpoint = torch.load(path, map_location=self.device, weights_only=False)
+            self.model.load_state_dict(checkpoint['state_dict'])
+            self.model.eval()
+            if checkpoint.get('scaler_mean') is not None:
+                self.scaler_mean = np.array(checkpoint['scaler_mean'], dtype=np.float32)
+                self.scaler_std = np.array(checkpoint['scaler_std'], dtype=np.float32)
+            self.rich_img_ensemble = checkpoint.get('rich_img_ensemble', None)
+            self.cnn_blend_weight = checkpoint.get('cnn_blend_weight', 0.0)
+            print(f"Loaded thermal CNN checkpoint from {path}")
+        elif os.path.exists(pkl_path):
+            with open(pkl_path, 'rb') as f:
+                pkg = pickle.load(f)
+            self.rich_img_ensemble = pkg.get('rich_img_ensemble')
+            self.cnn_blend_weight = 0.0
+            print(f"Loaded rich thermal image ensemble from {pkl_path}")

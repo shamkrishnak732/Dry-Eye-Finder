@@ -5,7 +5,7 @@ import time
 import base64
 import numpy as np
 from PIL import Image
-from fastapi import FastAPI, File, UploadFile, Form, HTTPException, Body
+from fastapi import FastAPI, File, UploadFile, Form, HTTPException, Body, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import Optional
@@ -21,9 +21,15 @@ from backend.hybrid_fusion import HybridFusionEngine
 # Initialize FastAPI App
 app = FastAPI(
     title="Dry Eye AI Detection Service",
-    description="Hybrid AI Service combining Thermal Anterior Segment Image Analysis (80%) and OSDI Score (20%)",
+    description="Hybrid AI Service combining Thermal Anterior Segment Image Analysis and OSDI Score",
     version="1.0.0"
 )
+
+@app.middleware("http")
+async def strip_api_prefix(request: Request, call_next):
+    if request.url.path.startswith("/api/"):
+        request.scope["path"] = request.url.path[4:]
+    return await call_next(request)
 
 # Enable CORS for frontend integration
 app.add_middleware(
@@ -44,23 +50,27 @@ fusion_engine = HybridFusionEngine(image_weight=0.80, osdi_weight=0.20)
 
 MODEL_DIR = os.path.join(os.path.dirname(__file__), "models")
 CNN_WEIGHTS = os.path.join(MODEL_DIR, "thermal_cnn_model.pt")
+IMG_ENSEMBLE_PKL = os.path.join(MODEL_DIR, "rich_image_ensemble.pkl")
 XGB_WEIGHTS = os.path.join(MODEL_DIR, "xgb_tabular_model.json")
 
 # Model Loading at Startup
 @app.on_event("startup")
 def startup_event():
     print("Loading Dry Eye AI Model Weights...")
-    if os.path.exists(CNN_WEIGHTS):
-        thermal_model.load_checkpoint(CNN_WEIGHTS)
-        print("Thermal CNN model loaded successfully.")
+    if os.path.exists(CNN_WEIGHTS) or os.path.exists(IMG_ENSEMBLE_PKL):
+        thermal_model.load_checkpoint(CNN_WEIGHTS, pkl_path=IMG_ENSEMBLE_PKL)
+        print("Thermal Image model loaded successfully.")
     else:
-        print(f"Notice: Thermal CNN weights not found at {CNN_WEIGHTS}. Running on initialization state.")
+        print(f"Notice: Thermal weights not found at {CNN_WEIGHTS}. Running on initialization state.")
 
     if os.path.exists(XGB_WEIGHTS):
         tabular_model.load()
         print("XGBoost Tabular model loaded successfully.")
     else:
         print(f"Notice: XGBoost weights not found at {XGB_WEIGHTS}. Using clinical baseline estimator.")
+
+    report_path = os.path.join(MODEL_DIR, "training_report.json")
+    fusion_engine.load_from_report(report_path)
 
 @app.get("/")
 def serve_index():
@@ -80,6 +90,14 @@ def serve_js(filename: str):
         return FileResponse(p, media_type="application/javascript")
     raise HTTPException(status_code=404, detail="File not found")
 
+@app.get("/{filename}.{ext}")
+def serve_images(filename: str, ext: str):
+    if ext.lower() not in ["jpg", "jpeg", "png", "svg", "webp", "gif"]:
+        raise HTTPException(status_code=404, detail="Not an image file")
+    p = f"{filename}.{ext}"
+    if os.path.exists(p):
+        return FileResponse(p)
+    raise HTTPException(status_code=404, detail="Image not found")
 
 class PredictJSONRequest(BaseModel):
     image_base64: Optional[str] = None
@@ -91,15 +109,17 @@ def health():
     """
     Health check endpoint returning model status, device, and configured weights.
     """
-    cnn_ready = os.path.exists(CNN_WEIGHTS)
+    cnn_ready = os.path.exists(CNN_WEIGHTS) or os.path.exists(IMG_ENSEMBLE_PKL)
     xgb_ready = os.path.exists(XGB_WEIGHTS)
     return {
         "status": "healthy",
         "service": "Dry Eye Detection AI Backend",
         "version": "1.0.0",
         "weights": {
-            "thermal_image": 0.80,
-            "osdi_tabular": 0.20
+            "thermal_image": fusion_engine.image_weight,
+            "osdi_tabular": fusion_engine.osdi_weight,
+            "thermal_sign": fusion_engine.thermal_sign_weight,
+            "threshold": fusion_engine.threshold
         },
         "target_accuracy": "100%",
         "models": {
@@ -122,8 +142,8 @@ async def upload_image(image: UploadFile = File(...)):
         pil_img = Image.open(io.BytesIO(contents)).convert('RGB')
         arr_224, metrics = extractor.process_image(pil_img)
 
-        # CNN prediction
-        p_img = thermal_model.predict_image(arr_224, metrics['feature_vector'])
+        # Thermal image prediction (Rich Thermal Ensemble + CNN)
+        p_img = thermal_model.predict_image(arr_224, metrics['feature_vector'], metrics.get('rich_feature_vector'))
         latency = (time.time() - t_start) * 1000.0
 
         return {
@@ -286,10 +306,10 @@ async def predict(
     if score is None:
         score = 0.0
 
-    # 1. Thermal Image Analysis (80% Weight)
+    # 1. Thermal Image Analysis
     if pil_img is not None:
         arr_224, metrics = extractor.process_image(pil_img)
-        p_img = thermal_model.predict_image(arr_224, metrics['feature_vector'])
+        p_img = thermal_model.predict_image(arr_224, metrics['feature_vector'], metrics.get('rich_feature_vector'))
     else:
         # Fallback if image not provided (impute neutral)
         metrics = None
@@ -301,7 +321,7 @@ async def predict(
     # 3. Compute thermal sign score for fusion
     thermal_sign = 0.0
     if metrics is not None:
-        from backend.train_pipeline import compute_thermal_sign_score
+        from backend.hybrid_fusion import compute_thermal_sign_score
         thermal_sign = compute_thermal_sign_score(metrics)
 
     # 4. Hybrid Fusion Engine (learned stacking or 80/20 fallback)

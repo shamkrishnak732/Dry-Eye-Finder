@@ -1,4 +1,7 @@
+import os
+import json
 import numpy as np
+from scipy.optimize import minimize
 
 
 class HybridFusionEngine:
@@ -14,66 +17,79 @@ class HybridFusionEngine:
       - Temperature Status ("Normal" | "Abnormal")
       - Clinical Recommendation
     """
-    def __init__(self, image_weight=0.80, osdi_weight=0.20, decision_threshold=0.50):
+    def __init__(self, image_weight=0.20, osdi_weight=0.75, thermal_sign_weight=0.05, decision_threshold=0.50):
         self.image_weight = image_weight
         self.osdi_weight = osdi_weight
+        self.thermal_sign_weight = thermal_sign_weight
         self.threshold = decision_threshold
-        # Learned stacking weights (trained via fit_stacking)
         self.stacking_weights = None
         self.stacking_bias = None
 
     def fit_stacking(self, image_probs, osdi_probs, thermal_signs, y_true):
         """
-        Learns optimal fusion weights via L2-regularized logistic regression stacking.
-        Inputs: arrays of probabilities from image model, OSDI model, and thermal sign scores.
-        Trains a small logistic regression: sigmoid(w1*p_img + w2*p_osdi + w3*t_sign + b)
+        Learns calibrated non-negative logistic stacking weights from Out-Of-Fold predictions
+        so weak validation noise cannot invert clinical feature weights.
         """
         image_probs = np.array(image_probs, dtype=np.float64)
         osdi_probs = np.array(osdi_probs, dtype=np.float64)
         thermal_signs = np.array(thermal_signs, dtype=np.float64)
         y = np.array(y_true, dtype=np.float64)
 
-        # Feature matrix for stacking: [p_img, p_osdi, therm_sign]
         X = np.column_stack([image_probs, osdi_probs, thermal_signs])
 
-        # Normalize features for stable optimization
-        x_mean = np.mean(X, axis=0)
-        x_std = np.std(X, axis=0)
-        x_std[x_std < 1e-8] = 1.0
-        X_norm = (X - x_mean) / x_std
+        def loss_fn(params):
+            w = params[:3]
+            b = params[3]
+            z = np.clip(X @ w + b, -15.0, 15.0)
+            p = 1.0 / (1.0 + np.exp(-z))
+            bce = -np.mean(y * np.log(np.clip(p, 1e-7, 1 - 1e-7)) + (1 - y) * np.log(np.clip(1 - p, 1e-7, 1 - 1e-7)))
+            reg = 0.02 * np.sum(w ** 2)
+            return bce + reg
 
-        # L2-regularized logistic regression (gradient descent)
-        N, D = X_norm.shape
-        w = np.zeros(D)
-        b = 0.0
-        lr = 0.5
-        reg = 0.01
-
-        for _ in range(500):
-            z = X_norm @ w + b
-            p = 1.0 / (1.0 + np.exp(-np.clip(z, -15.0, 15.0)))
-            grad_w = X_norm.T @ (p - y) / N + reg * w
-            grad_b = np.mean(p - y)
-            w -= lr * grad_w
-            b -= lr * grad_b
-
-        # Convert weights back to original (unnormalized) input space
-        w_orig = w / x_std
-        b_orig = b - np.sum(w * x_mean / x_std)
+        init = np.array([1.5, 3.0, 0.5, -2.5], dtype=np.float64)
+        bounds = [(0.0, 12.0), (0.0, 12.0), (0.0, 6.0), (-12.0, 4.0)]
+        res = minimize(loss_fn, init, method='L-BFGS-B', bounds=bounds)
+        w_orig = res.x[:3]
+        b_orig = float(res.x[3])
 
         self.stacking_weights = w_orig.tolist()
-        self.stacking_bias = float(b_orig)
+        self.stacking_bias = b_orig
 
-        # Report stacking accuracy
-        z_final = X @ np.array(self.stacking_weights) + self.stacking_bias
-        p_final = 1.0 / (1.0 + np.exp(-np.clip(z_final, -15.0, 15.0)))
+        z_final = np.clip(X @ w_orig + b_orig, -15.0, 15.0)
+        p_final = 1.0 / (1.0 + np.exp(-z_final))
         acc = np.mean((p_final >= 0.5).astype(int) == y)
-        print(f"Learned Stacking Fusion: weights={[round(w, 4) for w in self.stacking_weights]}, "
-              f"bias={self.stacking_bias:.4f}, train_acc={acc * 100:.2f}%")
+        print(f"Learned Non-Negative Stacking Fusion: weights={[round(w, 4) for w in self.stacking_weights]}, "
+              f"bias={self.stacking_bias:.4f}, OOF acc={acc * 100:.2f}%")
+
+    def load_from_report(self, report_path=r"backend\models\training_report.json"):
+        """Loads persisted fusion configuration and calibrated decision threshold from training_report.json."""
+        if not os.path.exists(report_path):
+            return False
+        try:
+            with open(report_path, 'r', encoding='utf-8') as f:
+                rep = json.load(f)
+            if rep.get("fusion_mode") == "calibrated_blend":
+                self.stacking_weights = None
+                self.stacking_bias = None
+                bw = rep.get("blend_weights", {})
+                self.image_weight = float(bw.get("thermal_image", 0.20))
+                self.osdi_weight = float(bw.get("osdi_tabular", 0.75))
+                self.thermal_sign_weight = float(bw.get("thermal_sign", 0.05))
+            elif rep.get("stacking_weights") is not None:
+                self.stacking_weights = [float(w) for w in rep["stacking_weights"]]
+                self.stacking_bias = float(rep.get("stacking_bias", 0.0))
+            if rep.get("optimal_threshold") is not None:
+                self.threshold = float(rep["optimal_threshold"])
+            print(f"Loaded Fusion config (mode={rep.get('fusion_mode', 'stacking')}, weights=({self.image_weight},{self.osdi_weight},{self.thermal_sign_weight}), threshold={self.threshold})")
+            return True
+        except Exception as e:
+            print(f"Notice: Could not load fusion config from {report_path}: {e}")
+            return False
 
     def _fuse_score(self, image_prob, osdi_prob, thermal_sign=0.0):
         """
-        Computes fused probability using learned stacking or fixed weights.
+        Computes calibrated hybrid probability combining thermal image model,
+        multimodal tabular ensemble, and clinical thermal sign score.
         """
         p_img = float(max(0.0, min(1.0, image_prob)))
         p_osdi = float(max(0.0, min(1.0, osdi_prob)))
@@ -86,8 +102,10 @@ class HybridFusionEngine:
                  self.stacking_bias)
             return float(1.0 / (1.0 + np.exp(-max(-15.0, min(15.0, z)))))
         else:
-            # Fallback to fixed-weight linear combination
-            return float(self.image_weight * p_img + self.osdi_weight * p_osdi)
+            w_sum = self.image_weight + self.osdi_weight + self.thermal_sign_weight
+            if w_sum <= 0:
+                return p_osdi
+            return float((self.image_weight * p_img + self.osdi_weight * p_osdi + self.thermal_sign_weight * t_sign) / w_sum)
 
     def compute_fusion(self, image_prob, osdi_prob, osdi_score, thermal_metrics=None, thermal_sign=0.0):
         """
@@ -173,3 +191,51 @@ class HybridFusionEngine:
             lines.append("Significant corneal temperature asymmetry or cold spots indicate rapid localized tear film breakup.")
 
         return " ".join(lines)
+
+
+def compute_thermal_sign_score(metrics):
+    """
+    Computes a calibrated thermal sign score from corneal & medial-canthus metrics.
+    Shared by both training evaluation and live /predict inference.
+    """
+    t_cc = metrics.get('central_cornea_temp', 35.0)
+    asym = metrics.get('bilateral_asymmetry', 0.2)
+    cold = metrics.get('tear_breakup_cold_spots', 0.1)
+    re_std = metrics.get('re', {}).get('t_std', 0.5)
+    le_std = metrics.get('le', {}).get('t_std', 0.5)
+    canthus_dep = metrics.get('canthus_depression', 1.2)
+    max_std = max(re_std, le_std)
+
+    score = 0.0
+    if t_cc < 33.5:
+        score += 0.30
+    elif t_cc < 34.0:
+        score += 0.22
+    elif t_cc < 34.5:
+        score += 0.12
+
+    if canthus_dep >= 2.2:
+        score += 0.20
+    elif canthus_dep >= 1.7:
+        score += 0.10
+
+    if asym >= 0.60:
+        score += 0.20
+    elif asym >= 0.45:
+        score += 0.14
+    elif asym >= 0.30:
+        score += 0.06
+
+    if cold > 0.18:
+        score += 0.20
+    elif cold > 0.12:
+        score += 0.12
+    elif cold > 0.08:
+        score += 0.04
+
+    if max_std > 1.0:
+        score += 0.10
+    elif max_std > 0.7:
+        score += 0.05
+
+    return min(1.0, score)

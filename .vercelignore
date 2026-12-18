@@ -1,0 +1,14 @@
+.git/
+scratch/
+__pycache__/
+*.pyc
+*.xlsx
+Dockerfile
+server.js
+train_*.py
+model_data.json
+new_model.json
+thermal_model_data.json
+cornea_detector_weights.json
+backend/models/dataset_cache.json
+backend/models/thermal_cnn_model.pt

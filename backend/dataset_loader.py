@@ -6,9 +6,10 @@ import numpy as np
 import pandas as pd
 from PIL import Image
 from backend.thermal_extractor import ThermalFeatureExtractor
+from backend.tabular_model import OSDITabularModel
 
 class DryEyeDataset:
-    """
+    r"""
     Loads and processes:
       1. Thermal images from D:\AI+ML (843 images, 77 subjects, 0S to 10S)
       2. Excel clinical data from 'Eye classification.xlsx' and 'N & PD Eye.xlsx'
@@ -161,9 +162,14 @@ class DryEyeDataset:
             print(f"Loading cached dataset from {self.cache_file}...")
             try:
                 with open(self.cache_file, 'r', encoding='utf-8') as f:
-                    self.samples = json.load(f)
-                print(f"Loaded {len(self.samples)} cached samples.")
-                return self.samples
+                    loaded = json.load(f)
+                if loaded and len(loaded[0].get('rich_feature_vector', [])) == 356:
+                    for rec in loaded:
+                        rec['tabular_vector'] = OSDITabularModel.build_multimodal_vector(rec['osdi'], rec['metrics'])
+                    self.samples = loaded
+                    print(f"Loaded {len(self.samples)} cached samples.")
+                    return self.samples
+                print("Dataset cache schema updated (expected 356 rich features). Recomputing...")
             except Exception as e:
                 print(f"Cache load failed: {e}. Recomputing...")
 
@@ -185,28 +191,7 @@ class DryEyeDataset:
                 _, metrics = self.extractor.process_image(path)
                 subj = self.subjects[sno]
 
-                # Expanded 16-feature tabular vector (all derivable from image at inference):
-                # [osdi, osdi_sev, cc_mean, cr10, asym, cold, re_mean, re_std,
-                #  re_cc, re_nc, re_tc, le_cc, le_mean, le_std, re_nt_grad, le_cold]
-                re_cr = subj['re']['cr10']
-                tab_vector = [
-                    float(subj['osdi']),                                       # 0: OSDI score
-                    float(subj['osdi_severity_idx']),                          # 1: OSDI severity index
-                    float(metrics['central_cornea_temp']),                      # 2: mean bilateral CC temp
-                    float(re_cr),                                               # 3: cooling rate 10s
-                    float(metrics['bilateral_asymmetry']),                       # 4: bilateral asymmetry
-                    float(metrics['tear_breakup_cold_spots']),                   # 5: cold spots ratio
-                    float(metrics['re']['t_mean']),                              # 6: RE mean temp
-                    float(metrics['re']['t_std']),                               # 7: RE thermal std
-                    float(metrics['re']['t_cc']),                                # 8: RE central cornea
-                    float(metrics['re']['t_nc']),                                # 9: RE nasal cornea
-                    float(metrics['re']['t_tc']),                                # 10: RE temporal cornea
-                    float(metrics['le']['t_cc']),                                # 11: LE central cornea
-                    float(metrics['le']['t_mean']),                              # 12: LE mean temp
-                    float(metrics['le']['t_std']),                               # 13: LE thermal std
-                    float(metrics['re']['t_nc'] - metrics['re']['t_tc']),        # 14: RE nasal-temporal gradient
-                    float(metrics['le']['cold_spots_ratio']),                    # 15: LE cold spots ratio
-                ]
+                tab_vector = OSDITabularModel.build_multimodal_vector(subj['osdi'], metrics)
 
                 record = {
                     'sno': sno,
@@ -219,6 +204,7 @@ class DryEyeDataset:
                     'osdi_severity_str': subj['osdi_severity_str'],
                     'metrics': metrics,
                     'feature_vector': metrics['feature_vector'],
+                    'rich_feature_vector': metrics['rich_feature_vector'],
                     'tabular_vector': tab_vector
                 }
                 self.samples.append(record)

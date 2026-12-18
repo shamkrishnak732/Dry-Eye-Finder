@@ -7,11 +7,31 @@
     {
       "src": "index.html",
       "use": "@vercel/static"
+    },
+    {
+      "src": "*.js",
+      "use": "@vercel/static"
+    },
+    {
+      "src": "*.jpg",
+      "use": "@vercel/static"
+    },
+    {
+      "src": "*.jpeg",
+      "use": "@vercel/static"
+    },
+    {
+      "src": "samples/**",
+      "use": "@vercel/static"
     }
   ],
   "routes": [
     {
       "src": "/api/(.*)",
+      "dest": "api/index.py"
+    },
+    {
+      "src": "/(health|upload-image|detect-cornea|detect-ocular-roi|predict|docs|openapi.json)",
       "dest": "api/index.py"
     },
     {
